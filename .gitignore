@@ -236,3 +236,6 @@ coverage.xml
 htmlcov/
 junit.xml
 
+# Skills de agentes: la fuente canónica es .agents/skills (opencode).
+.claude/
+

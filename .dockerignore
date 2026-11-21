@@ -11,6 +11,11 @@ tasks/
 # README.md
 LICENSE
 
+# Configuración de agentes: no forma parte del artefacto de ejecución.
+.agents/
+.claude/
+skills-lock.json
+
 # Entorno local y secretos: NUNCA deben entrar en la imagen.
 .env
 .env.*
