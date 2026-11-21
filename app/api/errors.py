@@ -10,12 +10,12 @@ effect: una app de test necesita los handlers sin arrastrar el arranque real.
 
 import logging
 from typing import Any
-from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.core.logging import new_trace_id
 from app.core.problem_types import PROBLEM_TYPE_PREFIX, ProblemType, resolve_problem_type
 from app.exceptions.base import PaperSoulError
 from app.exceptions.domain import MalformedJsonException
@@ -29,14 +29,38 @@ logger = logging.getLogger(__name__)
 INTERNAL_DETAIL = "Ocurrió un error interno. Inténtalo de nuevo más tarde."
 
 
-def new_trace_id() -> str:
-    """Identificador único de esta ocurrencia concreta.
+def trace_id_for_request(request: Request) -> str:
+    """Devuelve el `trace_id` de la petición; lo crea si no hay middleware."""
+    trace_id: str | None = getattr(request.state, "trace_id", None)
+    if not trace_id:
+        trace_id = new_trace_id()
+        request.state.trace_id = trace_id
+    return trace_id
 
-    Va en la respuesta para que el usuario pueda reportar el fallo y en el log
-    del servidor para poder encontrarlo. Sin esta correlación, un 5xx es
-    inaccionable desde fuera.
+
+def build_problem(
+    request: Request,
+    *,
+    problem_type: str,
+    title: str,
+    status: int,
+    detail: str | None = None,
+    invalid_params: list[InvalidParam] | None = None,
+) -> ProblemDetail:
+    """Construye el cuerpo de error con los miembros comunes ya resueltos.
+
+    `instance` y `trace_id` son iguales en todo error: centralizarlos evita que un
+    handler nuevo se olvide de ellos y rompa la correlación o la serialización.
     """
-    return str(uuid4())
+    return ProblemDetail(
+        type=problem_type,
+        title=title,
+        status=status,
+        detail=detail,
+        instance=request.url.path,
+        trace_id=trace_id_for_request(request),
+        invalid_params=invalid_params,
+    )
 
 
 def problem_response(
@@ -74,19 +98,14 @@ async def paper_soul_error_handler(request: Request, exc: Exception) -> JSONResp
     Por eso un error nuevo no necesita aquí su propio handler.
     """
     assert isinstance(exc, PaperSoulError)
-    trace_id = new_trace_id()
-
-    return problem_response_for_request(
+    problem = build_problem(
         request,
-        ProblemDetail(
-            type=exc.problem_type,
-            title=exc.title,
-            status=exc.status_code,
-            detail=exc.detail,
-            instance=request.url.path,
-            trace_id=trace_id,
-        ),
+        problem_type=exc.problem_type,
+        title=exc.title,
+        status=exc.status_code,
+        detail=exc.detail,
     )
+    return problem_response_for_request(request, problem)
 
 
 async def request_validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -99,7 +118,6 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
     reintentando con un JSON que nunca va a parsear (SPEC.md seccion 5.3).
     """
     assert isinstance(exc, RequestValidationError)
-    trace_id = new_trace_id()
     errors = exc.errors()
 
     if any(error["type"] == "json_invalid" for error in errors):
@@ -110,24 +128,22 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
         malformed = MalformedJsonException("El cuerpo de la petición no es JSON válido.")
         return problem_response_for_request(
             request,
-            ProblemDetail(
-                type=malformed.problem_type,
+            build_problem(
+                request,
+                problem_type=malformed.problem_type,
                 title=malformed.title,
                 status=malformed.status_code,
                 detail=malformed.detail,
-                instance=request.url.path,
-                trace_id=trace_id,
             ),
         )
 
     return problem_response_for_request(
         request,
-        ProblemDetail(
-            type=ProblemType.REQUEST_VALIDATION_FAILED,
+        build_problem(
+            request,
+            problem_type=ProblemType.REQUEST_VALIDATION_FAILED,
             title="Solicitud no procesable",
             status=422,
-            instance=request.url.path,
-            trace_id=trace_id,
             invalid_params=[_to_invalid_param(error) for error in errors],
         ),
     )
@@ -146,20 +162,19 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     contexto activo, de modo que leer `exc` no aportaría nada. El `noqa` evita
     silenciar el aviso con un uso artificial del parámetro.
     """
-    trace_id = new_trace_id()
+    trace_id = trace_id_for_request(request)
     logger.exception(
         "Error no controlado [trace_id=%s] %s %s", trace_id, request.method, request.url.path
     )
 
     return problem_response_for_request(
         request,
-        ProblemDetail(
-            type=ProblemType.INTERNAL_ERROR,
+        build_problem(
+            request,
+            problem_type=ProblemType.INTERNAL_ERROR,
             title="Error interno del servidor",
             status=500,
             detail=INTERNAL_DETAIL,
-            instance=request.url.path,
-            trace_id=trace_id,
         ),
     )
 

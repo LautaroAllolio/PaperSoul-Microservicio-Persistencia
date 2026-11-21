@@ -508,7 +508,9 @@ con el mismo milisegundo pueden repetirse o perderse al paginar (BSON trunca a m
 | `pdf_hash` duplicado | `409` | `urn:problem:papersoul:document-hash-conflict` | Conflicto de documento |
 | Excepción no controlada | `500` | `urn:problem:papersoul:internal-error` | Error interno del servidor |
 
-Todos incluyen `instance` = `request.url.path` y `trace_id` (UUID de correlación, también en el log).
+Todos incluyen `instance` = `request.url.path` y `trace_id`, tomado de `X-Correlation-Id`
+cuando la cabecera es segura y generado como UUID en caso contrario; el middleware lo
+devuelve en la respuesta y el formateador lo incluye en cada línea de log.
 
 **El corte 400 / 422 es semántico, no arbitrario:**
 
@@ -565,14 +567,13 @@ class ResourceNotFoundException(PaperSoulError):
 
 ```python
 # app/api/errors.py — el handler no conoce los tipos concretos, sólo la base
-async def paper_soul_error_handler(request: Request, exc: PaperSoulError) -> JSONResponse:
-    problem = ProblemDetail(
-        type=exc.problem_type,
+async def paper_soul_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    problem = build_problem(
+        request,
+        problem_type=exc.problem_type,
         title=exc.title,
         status=exc.status_code,
         detail=exc.detail,
-        instance=str(request.url.path),
-        trace_id=new_trace_id(),
     )
     return problem_response_for_request(request, problem)
 ```

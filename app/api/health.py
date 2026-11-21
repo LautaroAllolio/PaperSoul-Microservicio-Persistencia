@@ -6,9 +6,8 @@ import logging
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.api.errors import new_trace_id, problem_response_for_request
+from app.api.errors import build_problem, problem_response_for_request
 from app.core.problem_types import ProblemType
-from app.schemas.problem import ProblemDetail
 
 router = APIRouter(tags=["health"])
 logger = logging.getLogger(__name__)
@@ -34,19 +33,19 @@ async def ready(request: Request) -> JSONResponse:
             raise ConnectionError("MongoDB client is not initialized")
         timeout = request.app.state.settings.ready_ping_timeout_seconds
         await asyncio.wait_for(mongo_client.admin.command("ping"), timeout=timeout)
-    except Exception:
-        trace_id = new_trace_id()
-        logger.exception("MongoDB no está disponible [trace_id=%s]", trace_id)
-        return problem_response_for_request(
+    except Exception as exc:
+        problem = build_problem(
             request,
-            ProblemDetail(
-                type=ProblemType.DATABASE_UNAVAILABLE,
-                title="Base de datos no disponible",
-                status=503,
-                detail="La base de datos no está disponible.",
-                instance=request.url.path,
-                trace_id=trace_id,
-            ),
+            problem_type=ProblemType.DATABASE_UNAVAILABLE,
+            title="Base de datos no disponible",
+            status=503,
+            detail="La base de datos no está disponible.",
         )
+        logger.warning(
+            "MongoDB no disponible [trace_id=%s] (%s)",
+            problem.trace_id,
+            type(exc).__name__,
+        )
+        return problem_response_for_request(request, problem)
 
     return JSONResponse(content={"status": "ready", "database": "connected"})
