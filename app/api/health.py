@@ -27,12 +27,13 @@ async def health() -> dict[str, str]:
 
 @router.get("/ready")
 async def ready(request: Request) -> JSONResponse:
-    """Comprueba si Mongo puede atender una operación en un máximo de 500 ms."""
+    """Comprueba si Mongo responde dentro del presupuesto configurado en `Settings`."""
     try:
         mongo_client = request.app.state.mongo_client
         if mongo_client is None:
             raise ConnectionError("MongoDB client is not initialized")
-        await asyncio.wait_for(mongo_client.admin.command("ping"), timeout=0.5)
+        timeout = request.app.state.settings.ready_ping_timeout_seconds
+        await asyncio.wait_for(mongo_client.admin.command("ping"), timeout=timeout)
     except Exception:
         trace_id = new_trace_id()
         logger.exception("MongoDB no está disponible [trace_id=%s]", trace_id)

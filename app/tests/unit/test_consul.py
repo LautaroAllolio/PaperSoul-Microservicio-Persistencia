@@ -125,9 +125,13 @@ async def test_registration_retries_in_background_until_consul_recovers(
         return FakeResponse()
 
     monkeypatch.setattr(consul, "urlopen", flaky_urlopen)
-    monkeypatch.setattr(consul, "INITIAL_RETRY_DELAY", 0.01)
 
-    registrar = ConsulRegistrar(consul_settings())
+    registrar = ConsulRegistrar(
+        consul_settings(
+            consul_initial_retry_delay=0.01,
+            consul_max_retry_delay=0.02,
+        )
+    )
     await registrar.start()
     await asyncio.wait_for(registered.wait(), timeout=1)
     await registrar.stop()
@@ -176,3 +180,75 @@ async def test_missing_service_id_generates_unique_persistencia_id(
 
     registration = json.loads(captured[0].data or b"{}")
     assert re.fullmatch(r"persistencia-[0-9a-f]{8}", registration["ID"])
+
+
+async def test_custom_settings_change_tags_check_and_http_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[Request, float]] = []
+
+    def fake_urlopen(request: Request, timeout: float) -> FakeResponse:
+        captured.append((request, timeout))
+        return FakeResponse()
+
+    from app.core import consul
+
+    monkeypatch.setattr(consul, "urlopen", fake_urlopen)
+    settings = consul_settings(
+        service_name="persistencia-dev",
+        service_port=9100,
+        consul_check_interval="5s",
+        consul_check_timeout="2s",
+        consul_deregister_critical_after="30m",
+        consul_http_timeout=7.5,
+        traefik_host="persistencia.dev.local",
+        traefik_method="HEAD",
+        traefik_entrypoint="web",
+        traefik_tls=False,
+        traefik_retry_attempts=4,
+        traefik_retry_initial_interval="250ms",
+    )
+
+    await ConsulRegistrar(settings).register()
+
+    registration = json.loads(captured[0][0].data or b"{}")
+    assert captured[0][1] == 7.5
+    assert registration["Name"] == "persistencia-dev"
+    assert registration["Port"] == 9100
+    assert registration["Check"] == {
+        "HTTP": "http://10.20.30.40:9100/ready",
+        "Interval": "5s",
+        "Timeout": "2s",
+        "DeregisterCriticalServiceAfter": "30m",
+    }
+    assert set(registration["Tags"]) == {
+        "traefik.enable=true",
+        "traefik.http.routers.persistencia-dev.rule=Host(`persistencia.dev.local`) && Method(`HEAD`)",
+        "traefik.http.routers.persistencia-dev.entrypoints=web",
+        "traefik.http.routers.persistencia-dev.tls=false",
+        "traefik.http.routers.persistencia-dev.middlewares=persistencia-dev-retry",
+        "traefik.http.middlewares.persistencia-dev-retry.retry.attempts=4",
+        "traefik.http.middlewares.persistencia-dev-retry.retry.initialinterval=250ms",
+        "traefik.http.services.persistencia-dev.loadbalancer.server.port=9100",
+    }
+
+
+async def test_advertise_address_is_detected_lazily(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[Request] = []
+
+    def fake_urlopen(request: Request, timeout: float) -> FakeResponse:
+        captured.append(request)
+        return FakeResponse()
+
+    from app.core import consul
+
+    monkeypatch.setattr(consul, "urlopen", fake_urlopen)
+    monkeypatch.setattr(consul, "_detect_advertise_address", lambda: "192.168.1.50")
+
+    await ConsulRegistrar(consul_settings(advertise_addr=None)).register()
+
+    registration = json.loads(captured[0].data or b"{}")
+    assert registration["Address"] == "192.168.1.50"
+    assert registration["Check"]["HTTP"] == "http://192.168.1.50:8000/ready"

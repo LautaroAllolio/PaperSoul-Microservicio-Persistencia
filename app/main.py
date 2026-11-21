@@ -121,6 +121,7 @@ def create_app(
     # Antes del lifespan a propósito: los routers resuelven el servicio por `Depends`
     # al atender la primera petición, y para entonces el contenedor ya está aquí.
     app.state.container = container
+    app.state.settings = settings
     app.state.mongo_client = None
     app.state.mongo_database = None
     app.include_router(health_router)

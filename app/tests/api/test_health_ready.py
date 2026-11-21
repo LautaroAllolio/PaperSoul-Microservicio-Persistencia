@@ -8,6 +8,8 @@ import httpx
 import pytest
 from httpx import ASGITransport
 
+from app import main as main_module
+from app.core.config import Settings
 from app.main import create_app
 from app.tests.fakes import FakePdfRepository
 
@@ -70,6 +72,33 @@ async def test_ready_returns_503_when_mongo_ping_exceeds_500ms(
 
     assert response.status_code == 503
     assert response.json()["type"] == "urn:problem:papersoul:database-unavailable"
+
+
+async def test_ready_timeout_comes_from_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """El presupuesto de `/ready` se ajusta por entorno sin editar `health.py`."""
+    monkeypatch.setattr(
+        main_module,
+        "get_settings",
+        lambda: Settings(_env_file=None, ready_ping_timeout_seconds=0.05),
+    )
+    ping = AsyncMock()
+
+    async def slow_ping(command: str) -> dict[str, int]:
+        await asyncio.sleep(0.4)
+        return {"ok": 1}
+
+    ping.side_effect = slow_ping
+    app = create_app(repository=FakePdfRepository())
+    app.state.mongo_client = SimpleNamespace(admin=SimpleNamespace(command=ping))
+    client = httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")
+
+    async with client:
+        response = await client.get("/ready")
+
+    assert response.status_code == 503
+    assert app.state.settings.ready_ping_timeout_seconds == 0.05
 
 
 async def test_health_remains_live_without_a_mongo_client() -> None:

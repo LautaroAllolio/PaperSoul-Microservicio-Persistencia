@@ -1,128 +1,149 @@
-"""Registro de la instancia en la API HTTP del agente Consul."""
+"""Registro del servicio en Consul y etiquetas de enrutado de Traefik.
+
+SRP: esta clase sólo negocia con el agente Consul. No decide cuándo arrancar ni
+qué es MongoDB; eso vive en `main.py` y `database.py` respectivamente.
+"""
+
+from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
-import logging
 import socket
+import uuid
+from contextlib import suppress
 from urllib.error import URLError
-from urllib.parse import quote
 from urllib.request import Request, urlopen
-from uuid import uuid4
 
 from app.core.config import Settings
 
-logger = logging.getLogger(__name__)
-
-CONSUL_HTTP_TIMEOUT = 2.0
-INITIAL_RETRY_DELAY = 1.0
-MAX_RETRY_DELAY = 30.0
-
-TRAEFIK_TAGS = (
-    "traefik.enable=true",
-    "traefik.http.routers.persistencia.rule=Host(`persistencia.universidad.localhost`) && Method(`GET`)",
-    "traefik.http.routers.persistencia.entrypoints=https",
-    "traefik.http.routers.persistencia.tls=true",
-    "traefik.http.routers.persistencia.middlewares=persistencia-retry",
-    "traefik.http.middlewares.persistencia-retry.retry.attempts=2",
-    "traefik.http.middlewares.persistencia-retry.retry.initialinterval=500ms",
-)
+MAX_BACKOFF_EXPONENT = 10
 
 
 def _detect_advertise_address() -> str:
-    """Devuelve la primera IPv4 del host que no sea loopback."""
-    for result in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-        address = result[4][0]
-        if isinstance(address, str) and not ipaddress.ip_address(address).is_loopback:
-            return address
-    raise OSError("No se encontró una dirección IPv4 no loopback para anunciar en Consul")
+    """Devuelve una IPv4 no loopback, o el hostname si no hay ninguna."""
+    hostname = socket.gethostname()
+    try:
+        for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET):
+            address = str(info[4][0])
+            if not address.startswith("127."):
+                return address
+    except OSError:
+        pass
+    return hostname
 
 
 class ConsulRegistrar:
-    """Registra el servicio en segundo plano y lo desregistra al detenerse."""
+    """Registro en primer plano y reintento en segundo plano ante fallos.
+
+    No hereda de `threading.Thread` ni lanza hilos propios: usa `asyncio` para
+    integrarse con el `lifespan` de FastAPI y con el bucle de pruebas.
+    """
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self.service_id = settings.service_id or f"persistencia-{uuid4().hex[:8]}"
-        self._advertise_address = settings.advertise_addr or _detect_advertise_address()
         self._base_url = settings.consul_http_addr.rstrip("/")
-        self._stop_event = asyncio.Event()
-        self._registration_task: asyncio.Task[None] | None = None
+        self._service_id = settings.service_id or (
+            f"{settings.service_name}-{uuid.uuid4().hex[:8]}"
+        )
+        self._advertise_address = settings.advertise_addr
+        self._enabled = settings.consul_enabled
+        self._task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> ConsulRegistrar:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.stop()
 
     async def start(self) -> None:
-        """Inicia el registro sin esperar a que Consul esté disponible."""
-        if self._registration_task is None or self._registration_task.done():
-            self._registration_task = asyncio.create_task(self._register_until_available())
+        """Lanza el bucle de registro; no bloquea el arranque de la aplicación."""
+        if not self._enabled or self._task:
+            return
+        self._task = asyncio.create_task(self._register_until_available())
 
     async def stop(self) -> None:
-        """Detiene los reintentos y solicita el desregistro al agente."""
-        self._stop_event.set()
-        try:
-            if self._registration_task is not None:
-                await self._registration_task
-        finally:
+        """Cancela el bucle y solicita el desregistro al agente."""
+        if self._task:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        if self._enabled:
             await self.deregister()
 
     async def register(self) -> None:
-        """Registra la instancia en Consul sin bloquear el event loop."""
-        await asyncio.to_thread(self._register_service)
+        """Realiza el registro de forma síncrona; falla en alto si Consul no responde."""
+        address = await self._get_advertise_address()
+        await asyncio.to_thread(self._register_service, address)
 
     async def deregister(self) -> None:
-        """Elimina la instancia del agente Consul sin bloquear el event loop."""
-        await asyncio.to_thread(self._deregister_service)
+        """Elimina el registro del agente; un fallo aquí no debe impedir el apagado."""
+        url = f"{self._base_url}/v1/agent/service/deregister/{self._service_id}"
+        with suppress(URLError):
+            await asyncio.to_thread(self._put, url)
+
+    def _register_service(self, address: str) -> None:
+        settings = self._settings
+        url = f"{self._base_url}/v1/agent/service/register"
+        registration = {
+            "ID": self._service_id,
+            "Name": settings.service_name,
+            "Address": address,
+            "Port": settings.service_port,
+            "Tags": self._tags(),
+            "Check": {
+                "HTTP": f"http://{address}:{settings.service_port}/ready",
+                "Interval": settings.consul_check_interval,
+                "Timeout": settings.consul_check_timeout,
+                "DeregisterCriticalServiceAfter": settings.consul_deregister_critical_after,
+            },
+        }
+        self._put(url, data=registration)
+
+    def _tags(self) -> tuple[str, ...]:
+        settings = self._settings
+        router = settings.service_name
+        middleware = f"{router}-retry"
+        return (
+            "traefik.enable=true",
+            f"traefik.http.routers.{router}.rule=Host(`{settings.traefik_host}`) "
+            f"&& Method(`{settings.traefik_method}`)",
+            f"traefik.http.routers.{router}.entrypoints={settings.traefik_entrypoint}",
+            f"traefik.http.routers.{router}.tls={str(settings.traefik_tls).lower()}",
+            f"traefik.http.routers.{router}.middlewares={middleware}",
+            f"traefik.http.middlewares.{middleware}.retry.attempts={settings.traefik_retry_attempts}",
+            f"traefik.http.middlewares.{middleware}.retry.initialinterval={settings.traefik_retry_initial_interval}",
+            f"traefik.http.services.{router}.loadbalancer.server.port={settings.service_port}",
+        )
+
+    def _put(self, url: str, *, data: dict[str, object] | None = None) -> None:
+        body = json.dumps(data).encode() if data is not None else None
+        request = Request(
+            url,
+            data=body,
+            method="PUT",
+            headers={"Content-Type": "application/json"} if body else {},
+        )
+        with urlopen(request, timeout=self._settings.consul_http_timeout):
+            pass
+
+    async def _get_advertise_address(self) -> str:
+        if self._advertise_address is None:
+            self._advertise_address = await asyncio.to_thread(_detect_advertise_address)
+        return self._advertise_address
 
     async def _register_until_available(self) -> None:
-        delay = INITIAL_RETRY_DELAY
-        while not self._stop_event.is_set():
+        attempt = 0
+        while True:
             try:
                 await self.register()
-            except (OSError, TimeoutError, URLError) as exc:
-                logger.warning(
-                    "No se pudo registrar %s en Consul; próximo intento en %.1f s (%s)",
-                    self.service_id,
-                    delay,
-                    type(exc).__name__,
-                )
-                try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                except TimeoutError:
-                    delay = min(delay * 2, MAX_RETRY_DELAY)
-            else:
-                logger.info("Servicio %s registrado en Consul", self.service_id)
                 return
-
-    def _register_service(self) -> None:
-        registration = {
-            "Name": self._settings.service_name,
-            "ID": self.service_id,
-            "Address": self._advertise_address,
-            "Port": self._settings.service_port,
-            "Check": {
-                "HTTP": f"http://{self._advertise_address}:{self._settings.service_port}/ready",
-                "Interval": "3s",
-                "Timeout": "1s",
-                "DeregisterCriticalServiceAfter": "1m",
-            },
-            "Tags": [
-                *TRAEFIK_TAGS,
-                "traefik.http.services.persistencia.loadbalancer.server.port="
-                f"{self._settings.service_port}",
-            ],
-        }
-        self._put("/v1/agent/service/register", registration)
-
-    def _deregister_service(self) -> None:
-        service_id = quote(self.service_id, safe="")
-        self._put(f"/v1/agent/service/deregister/{service_id}")
-
-    def _put(self, path: str, body: dict[str, object] | None = None) -> None:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = Request(
-            f"{self._base_url}{path}",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="PUT",
-        )
-        with urlopen(request, timeout=CONSUL_HTTP_TIMEOUT) as response:
-            if not 200 <= response.status < 300:
-                raise URLError(f"Consul returned HTTP {response.status}")
+            except URLError:
+                exponent = min(attempt, MAX_BACKOFF_EXPONENT)
+                delay = min(
+                    self._settings.consul_initial_retry_delay * 2**exponent,
+                    self._settings.consul_max_retry_delay,
+                )
+                attempt += 1
+                await asyncio.sleep(delay)
