@@ -140,6 +140,7 @@ uv run python -V             # 3.11.x
 # --- Ejecutar ---
 uv run uvicorn app.main:app --reload --port 8000
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000   # sin reload (contenedor)
+# $SERVICE_PORT sustituye a 8000 en despliegues con otro puerto (ver §3.1).
 
 # --- Base de datos ---
 # Configurar MONGODB_URI para una instancia MongoDB externa antes de iniciar la app.
@@ -159,6 +160,47 @@ uv run pytest --cov=app --cov-report=term-missing    # con cobertura
 uv run python -c "import json,urllib.request as u; \
   print(json.dumps(json.load(u.urlopen('http://127.0.0.1:8000/openapi.json')),indent=2))"
 ```
+
+### 3.1 Configuración por entorno
+
+Toda variación entre entornos se lee en `app/core/config.py` (`Settings`). La plantilla
+normativa es `.env.example`; `README.md` §6 es su copia legible. Ningún valor de la tabla
+siguiente se escribe a mano en `app/core/consul.py`, `app/api/health.py` ni el `Dockerfile`.
+
+| Variable | Default | Uso |
+|---|---|---|
+| `MONGODB_URI` | `mongodb://localhost:27017` | URI del cliente Motor (recurso adjunto) |
+| `MONGODB_DATABASE` | `papersoul` | Base de datos seleccionada en `init_beanie` |
+| `CONSUL_HTTP_ADDR` | `http://consul:8500` | URL base del agente Consul |
+| `SERVICE_NAME` | `persistencia` | Nombre en Consul y prefijo de router/service/middleware de Traefik |
+| `SERVICE_PORT` | `8000` | Puerto real de uvicorn **y** anunciado a Consul/Traefik |
+| `PORT` | — | Alias de `SERVICE_PORT` para plataformas PaaS; gana `SERVICE_PORT` si ambas están |
+| `SERVICE_ID` | generado | ID de registro; sin él se deriva de `SERVICE_NAME` + 8 hex aleatorias |
+| `ADVERTISE_ADDR` | IPv4 detectada | Dirección anunciada al agente |
+| `CONSUL_ENABLED` | `true` | Activa registro/desregistro en el `lifespan` |
+| `CONSUL_HTTP_TIMEOUT` | `2.0` | Timeout del HTTP client hacia Consul (s) |
+| `CONSUL_INITIAL_RETRY_DELAY` | `1.0` | Primer backoff de registro (s) |
+| `CONSUL_MAX_RETRY_DELAY` | `30.0` | Tope del backoff exponencial (s) |
+| `CONSUL_CHECK_INTERVAL` | `3s` | Intervalo del check HTTP anunciado |
+| `CONSUL_CHECK_TIMEOUT` | `1s` | Timeout del check HTTP anunciado |
+| `CONSUL_DEREGISTER_CRITICAL_AFTER` | `1m` | Expulsión del servicio crítico |
+| `READY_PING_TIMEOUT_SECONDS` | `0.5` | Presupuesto del `ping` en `/ready` |
+| `TRAEFIK_HOST` | `persistencia.universidad.localhost` | Regla `Host()` del router |
+| `TRAEFIK_METHOD` | `GET` | Regla `Method()` del router (sólo lectura) |
+| `TRAEFIK_ENTRYPOINT` | `https` | Entrypoint del router |
+| `TRAEFIK_TLS` | `true` | Habilita TLS en el router |
+| `TRAEFIK_RETRY_ATTEMPTS` | `2` | Reintentos del middleware |
+| `TRAEFIK_RETRY_INITIAL_INTERVAL` | `500ms` | Intervalo inicial del middleware |
+| `LOG_LEVEL` | `INFO` | Nivel del logging raíz |
+| `PROBLEM_TYPE_BASE` | `urn:problem:papersoul` | Prefijo de los URN `type`; cambiarlo es breaking change |
+| `APP_TITLE` / `APP_VERSION` | `PaperSoul - Microservicio de Persistencia` / `0.1.0` | Metadatos OpenAPI |
+
+`PROBLEM_TYPE_BASE` se aplica en un único punto (`api/errors.py::problem_response`) sobre
+los URN del catálogo; los tipos ajenos al catálogo (p.ej. `about:blank`) no se reescriben.
+El `trace_id` se propaga de extremo a extremo mediante la cabecera `X-Correlation-Id`:
+si llega y es segura se reutiliza; si no, se genera un UUID. No existen procesos de
+administración acoplados al ciclo HTTP; la verificación de índices se ejecuta como test
+de integración (`pytest -m integration -k uniq`), sin añadir un binario al contenedor.
 
 ---
 
@@ -185,6 +227,7 @@ PaperSoul-Microservicio-Persistencia/
     │   │   └── documents.py          # Los 5 endpoints
     │   ├── dependencies.py           # Overrides de FastAPI → composition root
     │   ├── errors.py                 # Exception handlers → application/problem+json
+    │   ├── middleware.py             # X-Correlation-Id → request.state y logs
     │   └── health.py
     ├── services/                     # CAPA 2 — NEGOCIO
     │   └── document_service.py       # Casos de uso, reglas, orquestación
@@ -716,3 +759,6 @@ Cada criterio es binario y verificable con un comando.
 | `^[0-9a-f]{64}$` estricto | Aceptar mayúsculas y normalizar | Normalizar escondería un bug del productor en el campo que garantiza la deduplicación (§1.1, D-1) |
 | 415 para `Content-Type` | 400 del enunciado | RFC 9110 §15.5.16: 415 = formato no soportado; 400 implicaría que el servidor entendió el Content-Type (§1.1, D-2) |
 | Sin autenticación | JWT / mTLS | Red interna de microservicios; decisión del Tech Lead (§1.1, D-3) |
+| Configuración centralizada en `Settings` | Literales en Consul/Traefik/Dockerfile | Un entorno no debe requerir reconstruir la imagen; `SERVICE_PORT` es el puerto real, no sólo el anunciado (§3.1) |
+| `PROBLEM_TYPE_BASE` aplicado en `problem_response` | Regenerar el enum al importar | El enum es contrato y los tests comparan sus miembros; resolver el prefijo en la serialización mantiene ambos sin duplicar valores (§3.1) |
+| Sin proceso de administración | Script de verificación en el arranque HTTP | La comprobación de índices ya vive en tests de integración; un módulo bajo `app/` sin importar desde `main` rompería `test_architecture.py` (§3.1) |

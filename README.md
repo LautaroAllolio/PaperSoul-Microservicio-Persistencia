@@ -316,9 +316,11 @@ Un error en el tercer elemento de una colección se localiza como
 Sin el índice, el consumidor identificaría el campo fallido pero no su localización
 exacta, careciendo de información suficiente para corregir la carga útil.
 
-`trace_id` es un UUID presente **tanto en la respuesta como en el registro de
-bitácora** del servidor, lo que permite la correlación entre la incidencia observada y
-la traza registrada.
+`trace_id` está presente **tanto en la respuesta como en el registro de bitácora** del
+servidor. El middleware reutiliza `X-Correlation-Id` cuando llega una cabecera segura;
+si no, genera un UUID. La misma cabecera se devuelve en todas las respuestas y el
+formato de log incluye `[trace_id=...]`. Las credenciales de MongoDB se redactan antes
+de escribirse en el log.
 
 Las respuestas `500` no incorporan el texto de la excepción. `detail` es un literal fijo
 y la causa real se consigna únicamente en la bitácora: propagar el texto de la
@@ -389,6 +391,7 @@ configurados en ese entorno.
 docker build -t papersoul-persistencia .
 docker run --rm -p 8000:8000 \
   -e MONGODB_URI=mongodb://mongo-compartido:27017 \
+  -e SERVICE_PORT=8000 \
   papersoul-persistencia
 ```
 
@@ -398,7 +401,9 @@ URI según la configuración de red del entorno.
 
 La imagen se construye en etapas múltiples y se ejecuta como usuario sin privilegios.
 El parámetro `--host 0.0.0.0` resulta obligatorio: dentro del contenedor `127.0.0.1` no
-es accesible desde el exterior.
+es accesible desde el exterior. `SERVICE_PORT` gobierna a la vez el puerto de uvicorn,
+el anuncio a Consul y el puerto del `loadbalancer` de Traefik; el `EXPOSE` del
+`Dockerfile` es documental y debe acompañar al mapeo `-p` elegido.
 
 ---
 
@@ -455,13 +460,28 @@ Verifican los aspectos que no pueden comprobarse mediante un doble de prueba:
 | `MONGODB_URI` | `mongodb://localhost:27017` | Cadena de conexión a MongoDB |
 | `MONGODB_DATABASE` | `papersoul` | Nombre de la base de datos |
 | `CONSUL_HTTP_ADDR` | `http://consul:8500` | URL HTTP del agente Consul |
-| `SERVICE_NAME` | `persistencia` | Nombre del servicio en Consul |
-| `SERVICE_PORT` | `8000` | Puerto anunciado del servicio |
-| `SERVICE_ID` | generado por réplica | ID único; si se omite, se genera uno automáticamente |
+| `SERVICE_NAME` | `persistencia` | Nombre en Consul y prefijo de router/service/middleware de Traefik |
+| `SERVICE_PORT` | `8000` | Puerto real de uvicorn **y** anunciado a Consul/Traefik |
+| `PORT` | — | Alias de `SERVICE_PORT`; gana `SERVICE_PORT` si ambas están definidas |
+| `SERVICE_ID` | generado por réplica | ID único; se deriva de `SERVICE_NAME` si se omite |
 | `ADVERTISE_ADDR` | IPv4 detectada | Dirección anunciada; si se omite, se detecta una IPv4 no loopback |
 | `CONSUL_ENABLED` | `true` | Habilita el registro y desregistro en Consul |
+| `CONSUL_HTTP_TIMEOUT` | `2.0` | Timeout HTTP hacia Consul, en segundos |
+| `CONSUL_INITIAL_RETRY_DELAY` | `1.0` | Primer backoff de registro, en segundos |
+| `CONSUL_MAX_RETRY_DELAY` | `30.0` | Tope del backoff exponencial, en segundos |
+| `CONSUL_CHECK_INTERVAL` | `3s` | Intervalo del check HTTP anunciado |
+| `CONSUL_CHECK_TIMEOUT` | `1s` | Timeout del check HTTP anunciado |
+| `CONSUL_DEREGISTER_CRITICAL_AFTER` | `1m` | Expulsión de un servicio crítico |
+| `READY_PING_TIMEOUT_SECONDS` | `0.5` | Presupuesto del `ping` en `/ready` |
+| `TRAEFIK_HOST` | `persistencia.universidad.localhost` | Regla `Host()` del router |
+| `TRAEFIK_METHOD` | `GET` | Regla `Method()` del router |
+| `TRAEFIK_ENTRYPOINT` | `https` | Entrypoint del router |
+| `TRAEFIK_TLS` | `true` | Habilita TLS en el router |
+| `TRAEFIK_RETRY_ATTEMPTS` | `2` | Reintentos del middleware de Traefik |
+| `TRAEFIK_RETRY_INITIAL_INTERVAL` | `500ms` | Intervalo inicial del middleware |
 | `LOG_LEVEL` | `INFO` | Nivel de registro |
 | `PROBLEM_TYPE_BASE` | `urn:problem:papersoul` | Prefijo de los URN de `type` |
+| `APP_TITLE` / `APP_VERSION` | `PaperSoul - Microservicio de Persistencia` / `0.1.0` | Metadatos de OpenAPI |
 
 Si Consul no está disponible durante el arranque, la aplicación continúa y reintenta
 el registro en segundo plano con backoff exponencial. Al apagar el servicio, se solicita
