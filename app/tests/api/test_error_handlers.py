@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 from app.api.errors import register_exception_handlers
+from app.core.config import Settings
 from app.exceptions.domain import (
     DuplicateResourceException,
     InvalidDocumentIdException,
@@ -27,13 +28,19 @@ class Payload(BaseModel):
     items: list[int] = Field(default_factory=list)
 
 
-def build_app() -> FastAPI:
+def build_app(problem_type_base: str | None = None) -> FastAPI:
     """App minima con los handlers registrados y un router que los dispara.
 
     Se construye a mano en vez de usar el `main` real porque aqui se prueba el
     cableado de errores, no la configuracion de arranque ni el lifespan de Mongo.
+    La configuracion se publica igual que en `create_app`: los handlers la leen de
+    `request.app.state`, nunca de una variable global.
     """
     app = FastAPI()
+    app.state.settings = Settings(
+        _env_file=None,
+        **({"problem_type_base": problem_type_base} if problem_type_base else {}),
+    )
     register_exception_handlers(app)
 
     @app.get("/documents/{document_id}")
@@ -278,3 +285,22 @@ async def test_successful_request_is_untouched() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"filename": "ok"}
+
+
+async def test_problem_type_base_is_read_from_app_settings() -> None:
+    """La configuración del entorno llega al `type` sin tocar el enum ni los slugs."""
+    response = await request(
+        build_app(problem_type_base="urn:problem:custom"),
+        "GET",
+        "/documents/malformed-id",
+    )
+
+    assert response.status_code == 400
+    assert response.json()["type"] == "urn:problem:custom:invalid-document-id"
+
+    blank = await request(
+        build_app(),
+        "GET",
+        "/documents/malformed-id",
+    )
+    assert blank.json()["type"] == "urn:problem:papersoul:invalid-document-id"

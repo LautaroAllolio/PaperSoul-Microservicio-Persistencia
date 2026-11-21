@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.core.problem_types import ProblemType
+from app.core.problem_types import PROBLEM_TYPE_PREFIX, ProblemType, resolve_problem_type
 from app.exceptions.base import PaperSoulError
 from app.exceptions.domain import MalformedJsonException
 from app.schemas.problem import PROBLEM_JSON, InvalidParam, ProblemDetail
@@ -39,18 +39,32 @@ def new_trace_id() -> str:
     return str(uuid4())
 
 
-def problem_response(problem: ProblemDetail) -> JSONResponse:
+def problem_response(
+    problem: ProblemDetail,
+    problem_type_base: str = PROBLEM_TYPE_PREFIX,
+) -> JSONResponse:
     """Serializa un ProblemDetail como respuesta HTTP.
 
     `exclude_none=True` porque en RFC 9457 la ausencia de un miembro significa
     "sin información", y un `null` no es lo mismo: un cliente que comprueba
     `"detail" in body` trata ambos casos de forma distinta.
+
+    El prefijo URN se aplica aquí, en la frontera HTTP, y no al construir el enum:
+    el catálogo sigue siendo estable y `PROBLEM_TYPE_BASE` pasa a ser configuración
+    real sin duplicar los valores de `ProblemType`.
     """
+    payload = problem.model_dump(exclude_none=True, mode="json")
+    payload["type"] = resolve_problem_type(payload["type"], problem_type_base)
     return JSONResponse(
         status_code=problem.status,
-        content=problem.model_dump(exclude_none=True, mode="json"),
+        content=payload,
         media_type=PROBLEM_JSON,
     )
+
+
+def problem_response_for_request(request: Request, problem: ProblemDetail) -> JSONResponse:
+    """Punto único donde los handlers leen la configuración de la app."""
+    return problem_response(problem, request.app.state.settings.problem_type_base)
 
 
 async def paper_soul_error_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -62,7 +76,8 @@ async def paper_soul_error_handler(request: Request, exc: Exception) -> JSONResp
     assert isinstance(exc, PaperSoulError)
     trace_id = new_trace_id()
 
-    return problem_response(
+    return problem_response_for_request(
+        request,
         ProblemDetail(
             type=exc.problem_type,
             title=exc.title,
@@ -70,7 +85,7 @@ async def paper_soul_error_handler(request: Request, exc: Exception) -> JSONResp
             detail=exc.detail,
             instance=request.url.path,
             trace_id=trace_id,
-        )
+        ),
     )
 
 
@@ -93,7 +108,8 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
         # divergiria en silencio en cuanto el contrato cambiara, y el fallo apareceria
         # como un `type` desconocido en un cliente, no como un test rojo.
         malformed = MalformedJsonException("El cuerpo de la petición no es JSON válido.")
-        return problem_response(
+        return problem_response_for_request(
+            request,
             ProblemDetail(
                 type=malformed.problem_type,
                 title=malformed.title,
@@ -101,10 +117,11 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
                 detail=malformed.detail,
                 instance=request.url.path,
                 trace_id=trace_id,
-            )
+            ),
         )
 
-    return problem_response(
+    return problem_response_for_request(
+        request,
         ProblemDetail(
             type=ProblemType.REQUEST_VALIDATION_FAILED,
             title="Solicitud no procesable",
@@ -112,7 +129,7 @@ async def request_validation_error_handler(request: Request, exc: Exception) -> 
             instance=request.url.path,
             trace_id=trace_id,
             invalid_params=[_to_invalid_param(error) for error in errors],
-        )
+        ),
     )
 
 
@@ -134,7 +151,8 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         "Error no controlado [trace_id=%s] %s %s", trace_id, request.method, request.url.path
     )
 
-    return problem_response(
+    return problem_response_for_request(
+        request,
         ProblemDetail(
             type=ProblemType.INTERNAL_ERROR,
             title="Error interno del servidor",
@@ -142,7 +160,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
             detail=INTERNAL_DETAIL,
             instance=request.url.path,
             trace_id=trace_id,
-        )
+        ),
     )
 
 

@@ -30,3 +30,17 @@ class ProblemType(StrEnum):
     DOCUMENT_HASH_CONFLICT = f"{PROBLEM_TYPE_PREFIX}:document-hash-conflict"
     DATABASE_UNAVAILABLE = f"{PROBLEM_TYPE_PREFIX}:database-unavailable"
     INTERNAL_ERROR = f"{PROBLEM_TYPE_PREFIX}:internal-error"
+
+
+def resolve_problem_type(problem_type: str, base: str = PROBLEM_TYPE_PREFIX) -> str:
+    """Aplica `PROBLEM_TYPE_BASE` al serializar, sin regenerar el enum.
+
+    Sólo reescribe los URN del catálogo. Los tipos ajenos —como `about:blank`,
+    que RFC 9457 reserva— se devuelven intactos. Resolverlo aquí y no al importar
+    mantiene `ProblemType` como contrato estable y hace configurable el prefijo.
+    """
+    prefix = f"{PROBLEM_TYPE_PREFIX}:"
+    if not problem_type.startswith(prefix):
+        return problem_type
+    resolved_base = base.rstrip(":") or PROBLEM_TYPE_PREFIX
+    return f"{resolved_base}{problem_type[len(PROBLEM_TYPE_PREFIX) :]}"

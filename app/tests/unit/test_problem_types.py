@@ -4,7 +4,7 @@ Estos URNs son API publica: los clientes hacen `switch` sobre ellos. Si uno camb
 se rompe el contrato aunque el status HTTP siga igual (SPEC.md §7).
 """
 
-from app.core.problem_types import PROBLEM_TYPE_PREFIX, ProblemType
+from app.core.problem_types import PROBLEM_TYPE_PREFIX, ProblemType, resolve_problem_type
 
 
 def test_every_problem_type_has_the_agreed_prefix() -> None:
@@ -63,3 +63,28 @@ def test_slugs_are_snake_case() -> None:
         slug = problem_type.value.removeprefix(f"{PROBLEM_TYPE_PREFIX}:")
         assert slug == slug.lower()
         assert " " not in slug
+
+
+def test_resolve_problem_type_keeps_the_default_catalogue_untouched() -> None:
+    """El default no cambia el contrato ni siquiera al aplicar el resolvedor."""
+    for problem_type in ProblemType:
+        assert resolve_problem_type(problem_type.value) == problem_type.value
+
+
+def test_resolve_problem_type_applies_a_custom_base_only_to_catalogue_urns() -> None:
+    """`PROBLEM_TYPE_BASE` cambia el prefijo sin alterar los slugs ni tipos ajenos."""
+    assert (
+        resolve_problem_type(ProblemType.MALFORMED_JSON.value, "urn:problem:custom")
+        == "urn:problem:custom:malformed-json"
+    )
+    assert resolve_problem_type("about:blank", "urn:problem:custom") == "about:blank"
+    assert resolve_problem_type("https://example.com/error", "urn:problem:custom") == (
+        "https://example.com/error"
+    )
+    assert (
+        resolve_problem_type(ProblemType.INTERNAL_ERROR.value, "urn:problem:custom:")
+        == "urn:problem:custom:internal-error"
+    )
+    assert resolve_problem_type(ProblemType.INTERNAL_ERROR.value, "") == (
+        ProblemType.INTERNAL_ERROR.value
+    )

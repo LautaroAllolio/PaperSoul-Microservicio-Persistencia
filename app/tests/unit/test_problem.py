@@ -1,5 +1,6 @@
 """Tests del modelo ProblemDetail de RFC 9457 (lote S2, tarea 2.1)."""
 
+from app.api.errors import problem_response
 from app.core.problem_types import ProblemType
 from app.schemas.problem import PROBLEM_JSON, InvalidParam, ProblemDetail
 
@@ -120,3 +121,14 @@ def test_serializes_to_a_json_object() -> None:
     assert payload["status"] == 422
     assert payload["instance"] == "/api/v1/documents"
     assert payload["invalid_params"][0]["loc"] == ["body", "page_count"]
+
+
+def test_problem_response_does_not_rewrite_about_blank() -> None:
+    """RFC 9457 reserva `about:blank`; cambiarlo rompería a clientes genéricos."""
+    response = problem_response(
+        ProblemDetail(title="Sin tipo", status=500),
+        problem_type_base="urn:problem:custom",
+    )
+
+    assert response.media_type == PROBLEM_JSON
+    assert b'"type":"about:blank"' in response.body

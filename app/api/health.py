@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.api.errors import new_trace_id, problem_response
+from app.api.errors import new_trace_id, problem_response_for_request
 from app.core.problem_types import ProblemType
 from app.schemas.problem import ProblemDetail
 
@@ -37,7 +37,8 @@ async def ready(request: Request) -> JSONResponse:
     except Exception:
         trace_id = new_trace_id()
         logger.exception("MongoDB no está disponible [trace_id=%s]", trace_id)
-        return problem_response(
+        return problem_response_for_request(
+            request,
             ProblemDetail(
                 type=ProblemType.DATABASE_UNAVAILABLE,
                 title="Base de datos no disponible",
@@ -45,7 +46,7 @@ async def ready(request: Request) -> JSONResponse:
                 detail="La base de datos no está disponible.",
                 instance=request.url.path,
                 trace_id=trace_id,
-            )
+            ),
         )
 
     return JSONResponse(content={"status": "ready", "database": "connected"})

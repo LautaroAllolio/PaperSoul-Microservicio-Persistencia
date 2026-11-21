@@ -574,9 +574,11 @@ async def paper_soul_error_handler(request: Request, exc: PaperSoulError) -> JSO
         instance=str(request.url.path),
         trace_id=new_trace_id(),
     )
-    return JSONResponse(status_code=exc.status_code, content=problem.model_dump(exclude_none=True),
-                        media_type=PROBLEM_JSON)
+    return problem_response_for_request(request, problem)
 ```
+
+`problem_response` aplica `PROBLEM_TYPE_BASE` al `type` en la serialización, sin regenerar
+el enum `ProblemType`. Los tipos ajenos al catálogo, como `about:blank`, no se reescriben.
 
 **Por qué así y no de otra forma:** añadir un error nuevo es añadir *una* clase en `domain.py` con
 dos atributos. **Ni el handler ni el router cambian.** Un `except ResourceNotFoundException` nuevo en
